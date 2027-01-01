@@ -248,6 +248,20 @@ describe('Franchise File unit tests', () => {
             });
         });
 
+        it('Compressed C27 uses the main schema version from the tables', () => {
+            const file = new FranchiseFile(
+                'tests/data/DYNASTY-27COMPRESS',
+                franchiseFileOptions
+            );
+            // The file header has 809, which is the sum of 468 + 286 + 55
+            expect(file.rawContents.readUInt32LE(0x3e)).to.equal(809);
+            expect(file.expectedSchemaVersion).to.eql({
+                major: 468,
+                minor: 2,
+                gameYear: 27
+            });
+        });
+
         it('Compressed FTC', () => {
             const file = new FranchiseFile(
                 filePaths.ftc.tuningCompressed,
