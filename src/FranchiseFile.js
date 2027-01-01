@@ -99,6 +99,13 @@ class FranchiseFile extends EventEmitter {
         } else {
             this.unpackedFileContents = this._rawContents;
         }
+        if (this._gameYear === 27) {
+            this._expectedSchemaVersion =
+                getSchemaMetadataFromTables(
+                    this.unpackedFileContents,
+                    this._gameYear
+                ) ?? this._expectedSchemaVersion;
+        }
         if (this._settings.autoParse) {
             this.parse();
         }
@@ -758,6 +765,38 @@ function getCompressedSchema(data) {
         major: data.readUInt32LE(0x3e),
         minor: data.readUInt32LE(0x42)
     };
+}
+/**
+ * In 27, the version in the file header is the sum of the versions of every schema used in the file
+ * (ex: M27 995 = 648 + 273 + 74), so it can't identify the main schema.
+ * Each table header has the version of its own schema. The main schema is the one most tables use.
+ *
+ * @param {Buffer} data
+ * @param {number} gameYear
+ * @returns {SchemaMetadata?} null if no table has a schema version
+ */
+function getSchemaMetadataFromTables(data, gameYear) {
+    const TABLE_SCHEMA_MARKER = 'SPBF';
+    const counts = new Map();
+    let mainSchema = null;
+    let offset = data.indexOf(TABLE_SCHEMA_MARKER);
+    while (offset >= 0 && offset + 12 <= data.length) {
+        const major = data.readUInt32BE(offset + 4);
+        const minor = data.readUInt32BE(offset + 8);
+        // Array tables do not have a schema, so their version is 0
+        if (major > 0) {
+            const key = `${major}.${minor}`;
+            const count = (counts.get(key) ?? 0) + 1;
+            counts.set(key, count);
+            if (!mainSchema || count > mainSchema.count) {
+                mainSchema = { major, minor, count };
+            }
+        }
+        offset = data.indexOf(TABLE_SCHEMA_MARKER, offset + 4);
+    }
+    return mainSchema
+        ? { gameYear, major: mainSchema.major, minor: mainSchema.minor }
+        : null;
 }
 function getDecompressedM20Schema(data) {
     return {
