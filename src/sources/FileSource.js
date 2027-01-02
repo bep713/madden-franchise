@@ -42,21 +42,15 @@ class FileSource {
                 file.unpackedFileContents
             );
             file.unpackedFileContents = contents;
+            // With `sync`, nothing is awaited, so the file is written before this returns
+            const packed = sync
+                ? zlib.deflateSync(contents, DEFLATE_OPTIONS)
+                : await promisify(zlib.deflate)(contents, DEFLATE_OPTIONS);
+            const data = strategy.file.postPackFile(packedFileContents, packed);
             if (sync) {
-                const packed = zlib.deflateSync(contents, DEFLATE_OPTIONS);
-                fs.writeFileSync(
-                    destination,
-                    strategy.file.postPackFile(packedFileContents, packed)
-                );
+                fs.writeFileSync(destination, data);
             } else {
-                const packed = await promisify(zlib.deflate)(
-                    contents,
-                    DEFLATE_OPTIONS
-                );
-                await fs.promises.writeFile(
-                    destination,
-                    strategy.file.postPackFile(packedFileContents, packed)
-                );
+                await fs.promises.writeFile(destination, data);
             }
         } finally {
             if (isSaveOnChangeEnabled) {

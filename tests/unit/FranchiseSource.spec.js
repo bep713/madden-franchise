@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { pathToFileURL } from 'url';
 import { expect } from 'chai';
 import FranchiseFile from '../../src/FranchiseFile.js';
 import { FranchiseSourceError } from '../../src/FranchiseSource.js';
@@ -8,6 +9,7 @@ import { ChangeTracker } from '../../src/services/ChangeTracker.js';
 
 const UNCOMPRESSED_PATH = 'tests/data/26UNCOMPRESS.frt';
 const COMPRESSED_PATH = 'tests/data/CAREER-26COMPRESS';
+const FTC_PATH = 'tests/data/M22_FTC_COMPRESS.FTC';
 const PLAYER_TABLE_ID = 1612938518;
 const pristine = fs.readFileSync(UNCOMPRESSED_PATH);
 
@@ -222,6 +224,18 @@ describe('Franchise source unit tests', function () {
             ).to.equal('INVALID_CONTENTS');
         });
 
+        it('rejects contents that end inside a header', async () => {
+            const { file } = await openSource();
+            const { offset } = file.tables[100];
+            for (const length of [4, offset + 12, offset + 50, offset + 200]) {
+                const source = new BufferSource(pristine.subarray(0, length));
+                expect(
+                    await getCode(FranchiseFile.create(null, { source })),
+                    `${length} bytes`
+                ).to.equal('INVALID_CONTENTS');
+            }
+        });
+
         it('rejects compressed contents with a game year', async () => {
             const source = {
                 open: () => ({
@@ -332,6 +346,57 @@ describe('Franchise source unit tests', function () {
                 players.offset + players.header.table2StartIndex + field.index
             );
             expect(changes[0].data).to.have.length(field.maxLength);
+        });
+
+        it('writes the whole slot after the table buffer was rebuilt', async () => {
+            const { source, file, players, player } = await openSource();
+            player.FirstName = `Z${player.FirstName.slice(1)}`;
+            expect(players.hexData.length).to.be.above(0);
+            await file.save();
+
+            const field = player.getFieldByKey('FirstName').secondTableField;
+            const { changes } = source.writes[0];
+            expect(changes).to.have.length(1);
+            expect(changes[0].offset).to.equal(
+                players.offset + players.header.table2StartIndex + field.index
+            );
+            expect(changes[0].data).to.have.length(field.maxLength);
+        });
+
+        it('shows later edits in the table data after a save', async () => {
+            const { file, players, player } = await openSource();
+            player.FirstName = 'Al';
+            await file.save();
+            const before = Buffer.from(players.data);
+            player.AwarenessRating = player.AwarenessRating === 50 ? 51 : 50;
+            expect(players.data.equals(before)).to.equal(false);
+        });
+
+        it('does not write header words that are recalculated in older FTC files', async () => {
+            let changes;
+            const file = await FranchiseFile.create(null, {
+                source: {
+                    open: () => ({ contents: fs.readFileSync(FTC_PATH) }),
+                    onLoaded(loaded) {
+                        this.tracker = new ChangeTracker(loaded);
+                    },
+                    save() {
+                        changes = this.tracker.collect()[0].changes;
+                    }
+                }
+            });
+            const table = file.getTableByUniqueId(PLAYER_TABLE_ID);
+            await table.readRecords();
+            const record = table.records.find((row) => !row.isEmpty);
+            const field = record.getFieldByKey('AwarenessRating');
+            field.value = field.value === 1 ? 0 : 1;
+            expect(table.hexData.length).to.be.above(0);
+            await file.save();
+
+            expect(changes).to.have.length(1);
+            expect(changes[0].offset).to.be.at.least(
+                table.header.table1StartIndex
+            );
         });
 
         it('writes edited array entries and sizes', async () => {
@@ -849,6 +914,66 @@ describe('Saving and refreshing a file', function () {
         await file.refresh();
         expect((await readPlayer(file)).FirstName).to.equal('Al');
         await save;
+    });
+
+    it('reads again if a save starts during a refresh', async () => {
+        const { file, player } = await open();
+        const source = file._source;
+        const { refresh } = source;
+        let save;
+        let readCount = 0;
+        source.refresh = async (...args) => {
+            readCount += 1;
+            const { contents } = await refresh.apply(source, args);
+            if (readCount > 1) {
+                return { contents };
+            }
+            save = file.save();
+            return { contents: contents.subarray(0, 2000000) };
+        };
+        await file.refresh();
+        await save;
+        expect(readCount).to.equal(2);
+        expect((await readPlayer(file)).FirstName).to.equal(player.FirstName);
+    });
+
+    it('saves to a URL', async () => {
+        const { file, player } = await open();
+        const events = [];
+        file.on('saved', () => events.push('saved'));
+        player.FirstName = 'Al';
+        await file.save(pathToFileURL(path.join(directory, 'OTHER')));
+        expect(events).to.eql(['saved']);
+        expect(await getCode(file.refresh())).to.equal('UNSAVED_CHANGES');
+        await file.save(pathToFileURL(filePath));
+        await file.refresh();
+        expect((await readPlayer(file)).FirstName).to.equal('Al');
+    });
+
+    it('a listener that throws does not change the result of a save', async () => {
+        const { file } = await open();
+        const uncaught = [];
+        const mochaListeners = process.listeners('uncaughtException');
+        process.removeAllListeners('uncaughtException');
+        process.on('uncaughtException', (err) => uncaught.push(err.message));
+        try {
+            file.on('saved', () => {
+                throw new Error('saved listener');
+            });
+            file.on('save-error', () => {
+                throw new Error('save-error listener');
+            });
+            expect(await file.save()).to.equal('saved');
+            const missing = path.join(directory, 'missing', 'CAREER');
+            expect(await getCode(file.save(missing))).to.equal('ENOENT');
+            await new Promise((resolve) => setImmediate(resolve));
+        } finally {
+            process.removeAllListeners('uncaughtException');
+            mochaListeners.forEach((listener) =>
+                process.on('uncaughtException', listener)
+            );
+        }
+        expect(uncaught).to.eql(['saved listener', 'save-error listener']);
     });
 
     it('still rejects after a save to another path', async () => {

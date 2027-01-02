@@ -2,6 +2,7 @@ import path from 'path';
 import zlib from 'zlib';
 import Constants from './Constants.js';
 import events from 'events';
+import { fileURLToPath } from 'url';
 import FranchiseSchema from './FranchiseSchema.js';
 import utilService from './services/utilService.js';
 import FranchiseFileTable from './FranchiseFileTable.js';
@@ -13,6 +14,7 @@ import FileSource from './sources/FileSource.js';
 
 const EventEmitter = events.EventEmitter;
 const COMPRESSED_DATA_OFFSET = 0x52;
+const UNCOMPRESSED_HEADER_SIZE = 0x30;
 /**
  * @typedef {Object} AssetTable
  * @property {number} assetId
@@ -90,6 +92,8 @@ class FranchiseFile extends EventEmitter {
         this._isAutoSaveQueued = false;
         /** @private @type {Set<Promise<string>>} Saves that have started */
         this._runningSaves = new Set();
+        /** @private */
+        this._startedSaveCount = 0;
         // Table isChanged flags are cleared before a file is written, even if the write fails,
         // so they can't tell whether the file on disk is up to date
         /** @private */
@@ -223,7 +227,16 @@ class FranchiseFile extends EventEmitter {
                 currentOffset,
                 Math.min(currentOffset + 0x1000, contents.length) // we don't truly know the header size at this point so read ahead to be safe
             );
-            const header = strategy.table.parseHeader(currentTableHeader);
+            let header;
+            try {
+                header = strategy.table.parseHeader(currentTableHeader);
+            } catch (err) {
+                throw isStrict && err instanceof RangeError
+                    ? invalidContentsError(
+                          'The data ends inside a table header. It is incomplete or damaged.'
+                      )
+                    : err;
+            }
             const tableEndOffset =
                 currentOffset +
                 (type.year === 19 ? 0xe4 : 0xe8) +
@@ -284,17 +297,8 @@ class FranchiseFile extends EventEmitter {
     async _refresh(discardChanges) {
         this._assertSourceIsConnected();
         await this._parsing;
-        await Promise.allSettled(this._runningSaves);
-        if (!discardChanges && this._editCount !== this._savedEditCount) {
-            throw unsavedChangesError();
-        }
-        const editCount = this._editCount;
-
         // Nothing on this object changes until everything has been read and parsed
-        const loaded = loadContents(
-            await this._source.refresh(this),
-            this.settings
-        );
+        const { loaded, editCount } = await this._readSource(discardChanges);
         const strategy = StrategyPicker.pick(loaded.type);
         const tables = this._parseTables(
             loaded.unpackedFileContents,
@@ -333,6 +337,38 @@ class FranchiseFile extends EventEmitter {
         this.tables.forEach((table) => this._listenToTable(table));
         this.isLoaded = true;
         this._source.onLoaded?.(this);
+    }
+    /**
+     * Saves that can overlap aren't queued, so one can start while the source is being read. What was
+     * read can then be half-written, so it is read again.
+     * @private
+     * @param {boolean} discardChanges
+     * @returns {Promise<{ loaded: LoadedContents, editCount: number }>}
+     */
+    async _readSource(discardChanges) {
+        for (;;) {
+            while (this._runningSaves.size > 0) {
+                await Promise.allSettled(this._runningSaves);
+            }
+            if (!discardChanges && this._editCount !== this._savedEditCount) {
+                throw unsavedChangesError();
+            }
+            const editCount = this._editCount;
+            const saveCount = this._startedSaveCount;
+            try {
+                const loaded = loadContents(
+                    await this._source.refresh(this),
+                    this.settings
+                );
+                if (this._startedSaveCount === saveCount) {
+                    return { loaded, editCount };
+                }
+            } catch (err) {
+                if (this._startedSaveCount === saveCount) {
+                    throw err;
+                }
+            }
+        }
     }
     /** @private @template T @param {function(): Promise<T>} operation @returns {Promise<T>} */
     _enqueue(operation) {
@@ -384,6 +420,7 @@ class FranchiseFile extends EventEmitter {
     }
     /** @private @param {string?} [outputFilePath] @param {SaveOptions} [options] @returns {Promise<string>} */
     _startSave(outputFilePath, options) {
+        this._startedSaveCount += 1;
         const save = this._save(outputFilePath, options).finally(() =>
             this._runningSaves.delete(save)
         );
@@ -407,15 +444,30 @@ class FranchiseFile extends EventEmitter {
             editCount = this._editCount;
             await save;
         } catch (err) {
-            this.emit('save-error', err);
+            this._emitSaveResult('save-error', err);
             throw err;
         }
         // A file can be saved during a refresh. After that, this save says nothing about the new tables
         if (this.tables === tables && isSamePath(destination, this.filePath)) {
             this._markSaved(editCount);
         }
-        this.emit('saved');
+        this._emitSaveResult('saved');
         return 'saved';
+    }
+    /**
+     * The result of a save doesn't depend on its listeners. If one throws, that is an uncaught exception
+     * @private
+     * @param {string} name
+     * @param {...*} args
+     */
+    _emitSaveResult(name, ...args) {
+        try {
+            this.emit(name, ...args);
+        } catch (err) {
+            queueMicrotask(() => {
+                throw err;
+            });
+        }
     }
     /** @private @param {number} editCount */
     _markSaved(editCount) {
@@ -718,7 +770,7 @@ function loadContents(opened, settings) {
 
 /** @param {SourceContents} opened @param {FranchiseFileSettings} settings @returns {FileType} */
 function getKnownType({ contents, gameYear, gameType }, settings) {
-    if (isCompressed(contents)) {
+    if (contents.length < UNCOMPRESSED_HEADER_SIZE || isCompressed(contents)) {
         throw invalidContentsError(
             'The source did not return uncompressed franchise data.'
         );
@@ -775,9 +827,17 @@ function clearChangedFlags(table) {
     );
 }
 
-/** @param {string?} a @param {string?} b @returns {boolean} */
+/** @param {string | URL | null} a @param {string | URL | null} b @returns {boolean} */
 function isSamePath(a, b) {
-    return a === b || Boolean(a && b && path.resolve(a) === path.resolve(b));
+    return a === b || resolvePath(a) === resolvePath(b);
+}
+
+/** Other types that `fs` accepts, such as Buffers, are returned as they are. */
+function resolvePath(value) {
+    if (value instanceof URL) {
+        return fileURLToPath(value);
+    }
+    return typeof value === 'string' ? path.resolve(value) : value;
 }
 
 /** @param {string} message */

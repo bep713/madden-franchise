@@ -20,6 +20,8 @@
 
 // Fields never span more than one word, so comparing whole words keeps a field's bytes together
 const WORD_SIZE = 4;
+// Table2 length, table3 length and capacity, as distances before the header's offsetStart
+const RECALCULATED_WORDS = [44, 40, 24];
 // Unchanged blocks of this size are skipped with one native compare
 const BLOCK_SIZE = 4096;
 
@@ -37,7 +39,11 @@ export class ChangeTracker {
         /** @private @type {Map<FranchiseFileTable, Buffer>} Saved tables that no longer fit in `_contents` */
         this._resizedTables = new Map();
     }
-    /** @returns {Array<TableChanges>} every table that differs from what was last read or saved */
+    /**
+     * Also writes pending edits into `table.data` and clears the changed flags of records and fields.
+     * `table.isChanged` stays set until the save succeeded.
+     * @returns {Array<TableChanges>} every table that differs from what was last read or saved
+     */
     collect() {
         return this._file.tables
             .filter((table) => table.isChanged)
@@ -72,7 +78,7 @@ export class ChangeTracker {
 
 /** @param {FranchiseFileTable} table @param {Buffer} original @returns {TableChanges} */
 function collectTable(table, original) {
-    const changedSlots = applyPendingEdits(table);
+    applyPendingEdits(table);
     if (table.data.length !== original.length) {
         const change = {
             offset: 0,
@@ -81,129 +87,96 @@ function collectTable(table, original) {
         };
         return { table, isResized: true, changes: [change] };
     }
-    const changes = getChangedRanges(table, original, changedSlots).map(
-        ({ start, end }) => ({
-            offset: start,
-            expected: Buffer.from(original.subarray(start, end)),
-            data: Buffer.from(table.data.subarray(start, end))
-        })
-    );
+    const changes = getChangedRanges(table, original).map(({ start, end }) => ({
+        offset: start,
+        expected: Buffer.from(original.subarray(start, end)),
+        data: Buffer.from(table.data.subarray(start, end))
+    }));
     return { table, isResized: false, changes };
-}
-
-/**
- * @param {FranchiseFileTable} table
- * @param {Buffer} original as long as the table's data
- * @param {Array<Range>} changedSlots
- * @returns {Array<Range>}
- */
-function getChangedRanges(table, original, changedSlots) {
-    // updateBuffer() recalculates the table's capacity, often to a different value than the game's.
-    // That isn't an edit
-    const capacityStart = table.header.offsetStart - 24;
-    original.copy(
-        table.data,
-        capacityStart,
-        capacityStart,
-        capacityStart + WORD_SIZE
-    );
-    const stringsStart = table.header.table2StartIndex;
-    // The store name before the data can have any length, so words are counted from the rows
-    const wordsStart = table.header.table1StartIndex % WORD_SIZE;
-    const ranges = [
-        ...findDifferences(table.data, original, 0, wordsStart, 1),
-        ...findDifferences(
-            table.data,
-            original,
-            wordsStart,
-            stringsStart,
-            WORD_SIZE
-        )
-    ];
-    // Strings and blobs are written as whole slots, so a partial write can't mix two values
-    const slots = changedSlots.filter(({ start, end }) => {
-        return table.data.compare(original, start, end, start, end) !== 0;
-    });
-    return ranges.concat(
-        mergeRanges(
-            slots.concat(
-                findDifferences(
-                    table.data,
-                    original,
-                    stringsStart,
-                    table.data.length,
-                    1
-                )
-            )
-        )
-    );
 }
 
 /**
  * Writes edits that only exist on records and fields into `table.data`. `table.isChanged` stays set,
  * so the table is collected again if the save fails.
- * @param {FranchiseFileTable} table @returns {Array<Range>} slots of the changed strings and blobs
+ * @param {FranchiseFileTable} table
  */
 function applyPendingEdits(table) {
-    const { header } = table;
-    const strings = getChangedFields(table.table2Records);
-    const blobs = getChangedFields(table.table3Records);
-    const stringsEnd = header.hasThirdTable
-        ? header.table3StartIndex
-        : table.data.length;
-    if (
-        // Compact strings move when one changes length
-        header.hasCompactTable2 ||
-        !hasRoomFor(strings, header.table2StartIndex, stringsEnd) ||
-        !hasRoomFor(blobs, header.table3StartIndex, table.data.length)
-    ) {
-        table.updateBuffer();
-        return [];
+    const previous = table.data;
+    table.updateBuffer();
+    if (table.data.length === previous.length) {
+        // Records share memory with the previous buffer, so later edits keep showing up in it
+        table.data.copy(previous);
+        table.data = previous;
     }
-    const changedRecords = table.records.filter((record) => record.isChanged);
-    changedRecords.forEach((record) => {
-        // Usually the same memory, but not after updateBuffer() replaced table.data
-        record.hexData.copy(
-            table.data,
-            header.table1StartIndex + record.index * header.record1Size
-        );
+}
+
+/**
+ * @param {FranchiseFileTable} table
+ * @param {Buffer} original as long as the table's data
+ * @returns {Array<Range>}
+ */
+function getChangedRanges(table, original) {
+    const { data, header } = table;
+    // updateBuffer() recalculates these, often to different values than the game's. That isn't an edit
+    RECALCULATED_WORDS.forEach((distance) => {
+        const start = header.offsetStart - distance;
+        original.copy(data, start, start, start + WORD_SIZE);
     });
-    if (table.isArray && changedRecords.length > 0) {
-        table.arraySizes.forEach((arraySize, index) => {
-            table.data.writeUInt32BE(arraySize, header.headerSize + index * 4);
-        });
-    }
+    const stringsStart = header.table2StartIndex;
+    // The store name before the data can have any length, so words are counted from the rows
+    const wordsStart = header.table1StartIndex % WORD_SIZE;
     return [
-        ...applyFieldEdits(table, strings, header.table2StartIndex),
-        ...applyFieldEdits(table, blobs, header.table3StartIndex)
+        ...findDifferences(data, original, 0, wordsStart, 1),
+        ...findDifferences(data, original, wordsStart, stringsStart, WORD_SIZE),
+        // Strings and blobs are written as whole slots, so a partial write can't mix two values
+        ...growToSlots(
+            findDifferences(data, original, stringsStart, data.length, 1),
+            getSlots(table)
+        )
     ];
 }
 
-function getChangedFields(fields) {
+/** @param {FranchiseFileTable} table @returns {Array<Range>} slots of the strings and blobs that were read, in order */
+function getSlots({ header, table2Records, table3Records }) {
+    /** @type {Map<number, number>} */
+    const ends = new Map();
+    const addSlots = (fields, sectionStart) => {
+        fields.forEach(({ index, hexData, fieldReference }) => {
+            // Empty rows hold meaningless offsets
+            if (hexData && !fieldReference?._parent?.isEmpty) {
+                const start = sectionStart + index;
+                const end = start + hexData.length;
+                ends.set(start, Math.max(end, ends.get(start) ?? 0));
+            }
+        });
+    };
+    addSlots(table2Records, header.table2StartIndex);
+    addSlots(table3Records, header.table3StartIndex);
     return (
-        fields
-            .filter((field) => field.isChanged && field.hexData)
-            .sort((a, b) => a.index - b.index)
-            // Same rule as saving a file: empty rows all point at the first slot
-            .filter((field, position) => position === 0 || field.index !== 0)
+        Array.from(ends, ([start, end]) => ({ start, end }))
+            .sort((a, b) => a.start - b.start)
+            // Several rows can share the first slot, with fields of different lengths
+            .map(({ start, end }, position, slots) => ({
+                start,
+                end: Math.min(end, slots[position + 1]?.start ?? end)
+            }))
     );
 }
 
-/** @returns {boolean} */
-function hasRoomFor(fields, sectionStart, sectionEnd) {
-    return fields.every(
-        ({ index, hexData }) =>
-            sectionStart + index + hexData.length <= sectionEnd
-    );
-}
-
-/** @returns {Array<Range>} */
-function applyFieldEdits(table, fields, sectionStart) {
-    return fields.map(({ index, hexData }) => {
-        const start = sectionStart + index;
-        hexData.copy(table.data, start);
-        return { start, end: start + hexData.length };
+/**
+ * @param {Array<Range>} ranges in order
+ * @param {Array<Range>} slots in order, without overlaps
+ * @returns {Array<Range>} the ranges, and every slot that one of them touches
+ */
+function growToSlots(ranges, slots) {
+    let position = 0;
+    const touched = slots.filter(({ start, end }) => {
+        while (position < ranges.length && ranges[position].end <= start) {
+            position += 1;
+        }
+        return position < ranges.length && ranges[position].start < end;
     });
+    return mergeRanges(ranges.concat(touched));
 }
 
 /** @returns {Array<Range>} */
