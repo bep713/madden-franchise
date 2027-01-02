@@ -42,6 +42,7 @@ New branch from `master` after PR #32 merges.
 `create(null, { source })` awaits `source.open()`, then builds the file from the returned contents. `new FranchiseFile(...)` stays synchronous and file-only, and throws if given a `source`. The source is read once and kept on the file. It is **not** stored on `settings`: existing tests deep-compare `file.settings`, and assigning `file.settings = {...}` would drop it.
 
 ### Contract
+**Replaced by `source-contract.md`, along with "FranchiseFile behaviour with a source" where they differ, and "Collecting changes".**
 ```
 open():    { contents: Buffer, gameYear, gameType }   // uncompressed FrTk blob
 refresh(): same as open(), may reuse known addresses

@@ -1,4 +1,3 @@
-import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 import Constants from './Constants.js';
@@ -10,11 +9,7 @@ import StrategyPicker from './strategies/StrategyPicker.js';
 import FranchiseFileSettings from './FranchiseFileSettings.js';
 import schemaPickerService from './services/schemaPicker.js';
 import { FranchiseSourceError } from './FranchiseSource.js';
-import {
-    clearChangedFlags,
-    collectSourceChanges,
-    hasSourceChanges
-} from './services/sourceChanges.js';
+import FileSource from './sources/FileSource.js';
 
 const EventEmitter = events.EventEmitter;
 const COMPRESSED_DATA_OFFSET = 0x52;
@@ -35,6 +30,12 @@ const COMPRESSED_DATA_OFFSET = 0x52;
  * @typedef {import('./strategies/StrategyPicker.js').Table3FieldStrategy} Table3FieldStrategy
  * @typedef {import('./FranchiseSource.js').FranchiseSource} FranchiseSource
  * @typedef {import('./FranchiseSource.js').SourceContents} SourceContents
+ */
+/**
+ * @typedef {Object} SaveOptions
+ * @property {boolean} [sync] write the file before `save()` returns. Other sources can ignore this
+ * @property {boolean} [force] overwrite changes that the source made since it was last read. Files
+ * are always overwritten
  */
 /**
  * Franchise data that has been read and identified, but not parsed yet
@@ -62,11 +63,11 @@ class FranchiseFile extends EventEmitter {
      *
      * @param {string} filePath
      * @param {FranchiseFileSettings} settings
-     * @param {SourceContents} [openedSource] internal: what `settings.source` returned. Use create() instead
+     * @param {SourceContents} [openedContents] internal: what `settings.source` returned. Use create() instead
      */
-    constructor(filePath, settings, openedSource) {
+    constructor(filePath, settings, openedContents) {
         super();
-        if (settings?.source && !openedSource) {
+        if (settings?.source && !openedContents) {
             throw new Error(
                 'The source setting only works with FranchiseFile.create(null, { source }).'
             );
@@ -75,20 +76,20 @@ class FranchiseFile extends EventEmitter {
         this._settings = new FranchiseFileSettings(settings);
         this.isLoaded = false;
         // The source is kept here, because updating the settings would drop it
-        /** @private @type {FranchiseSource?} */
-        this._source = openedSource ? settings.source : null;
+        /** @private @type {FranchiseSource | FileSource} */
+        this._source = openedContents ? settings.source : new FileSource();
         /** @private */
         this._isSourceDisconnected = false;
-        /** @private @type {Buffer?} What the source holds. Records edit their table's buffer in place, so this is a separate copy */
-        this._pristineContents = null;
-        /** @private @type {Set<FranchiseFileTable>} Tables that may differ from the source */
-        this._editedTables = new Set();
-        /** @private @type {Promise<void>} Runs source operations and refreshes one at a time */
+        /** @private Damaged files could always be opened, so only other sources are checked */
+        this._isFirstParseStrict = Boolean(openedContents);
+        /** @private @type {Map<FranchiseFileTable, number>} Unsaved tables, with `_editCount` after their last edit */
+        this._editedTables = new Map();
+        /** @private @type {Promise<void>} Runs refreshes and most saves one at a time */
         this._queue = Promise.resolve();
         /** @private */
         this._isAutoSaveQueued = false;
-        /** @private @type {Set<Promise<string>>} */
-        this._fileSaves = new Set();
+        /** @private @type {Set<Promise<string>>} Saves that have started */
+        this._runningSaves = new Set();
         // Table isChanged flags are cleared before a file is written, even if the write fails,
         // so they can't tell whether the file on disk is up to date
         /** @private */
@@ -104,10 +105,12 @@ class FranchiseFile extends EventEmitter {
             this._filePath = filePath;
         }
         this._setContents(
-            openedSource
-                ? loadSourceContents(openedSource, this._settings)
-                : loadFileContents(fs.readFileSync(filePath), this._settings)
+            loadContents(
+                openedContents ?? this._source.openSync(this._filePath),
+                this._settings
+            )
         );
+        this._source.onLoaded?.(this);
         if (this._settings.autoParse) {
             this.parse();
         }
@@ -128,9 +131,6 @@ class FranchiseFile extends EventEmitter {
         this.packedFileContents = loaded.packedFileContents;
         /** @type {Buffer} */
         this.unpackedFileContents = loaded.unpackedFileContents;
-        if (this._source) {
-            this._pristineContents = Buffer.from(loaded.unpackedFileContents);
-        }
     }
     /**
      * Reads all tables and schemas. Emits `ready` or `error` when done.
@@ -151,7 +151,7 @@ class FranchiseFile extends EventEmitter {
                 this.unpackedFileContents,
                 this._type,
                 this.strategy,
-                this._source !== null
+                this._isFirstParseStrict
             );
             this.tables.forEach((table) => this._listenToTable(table));
             resolve();
@@ -235,8 +235,7 @@ class FranchiseFile extends EventEmitter {
                 (header.table2Length || 0) +
                 (header.table3Length || 0);
             if (isStrict && tableEndOffset > contents.length) {
-                throw new FranchiseSourceError(
-                    'INVALID_CONTENTS',
+                throw invalidContentsError(
                     `Table ${header.name} runs past the end of the data. The data is incomplete or damaged.`
                 );
             }
@@ -260,15 +259,9 @@ class FranchiseFile extends EventEmitter {
         const onChange = () => {
             table.isChanged = true;
             this._editCount += 1;
-            if (this._source) {
-                this._editedTables.add(table);
-            }
+            this._editedTables.set(table, this._editCount);
             if (this.settings.saveOnChange) {
-                if (this._source) {
-                    this._queueAutoSave();
-                } else {
-                    this.packFile();
-                }
+                this._autoSave();
             }
             this.emit('change', table);
         };
@@ -291,19 +284,17 @@ class FranchiseFile extends EventEmitter {
     async _refresh(discardChanges) {
         this._assertSourceIsConnected();
         await this._parsing;
-        await Promise.allSettled(this._fileSaves);
-        if (!discardChanges && this._hasUnsavedChanges()) {
+        await Promise.allSettled(this._runningSaves);
+        if (!discardChanges && this._editCount !== this._savedEditCount) {
             throw unsavedChangesError();
         }
         const editCount = this._editCount;
 
         // Nothing on this object changes until everything has been read and parsed
-        const loaded = this._source
-            ? loadSourceContents(await this._source.refresh(), this.settings)
-            : loadFileContents(
-                  await fs.promises.readFile(this.filePath),
-                  this.settings
-              );
+        const loaded = loadContents(
+            await this._source.refresh(this),
+            this.settings
+        );
         const strategy = StrategyPicker.pick(loaded.type);
         const tables = this._parseTables(
             loaded.unpackedFileContents,
@@ -341,15 +332,7 @@ class FranchiseFile extends EventEmitter {
         this.tables = tables;
         this.tables.forEach((table) => this._listenToTable(table));
         this.isLoaded = true;
-    }
-    /** @private @returns {boolean} */
-    _hasUnsavedChanges() {
-        if (this._source) {
-            return [...this._editedTables].some((table) =>
-                hasSourceChanges(table, this._pristineContents)
-            );
-        }
-        return this._editCount !== this._savedEditCount;
+        this._source.onLoaded?.(this);
     }
     /** @private @template T @param {function(): Promise<T>} operation @returns {Promise<T>} */
     _enqueue(operation) {
@@ -370,63 +353,84 @@ class FranchiseFile extends EventEmitter {
         }
     }
     /**
-     * Disconnects from the source. Does nothing for files.
+     * Disconnects from the source. Does nothing for files, and for sources without `close()`.
      * @returns {Promise<void>}
      */
     disconnectSource() {
         return this._enqueue(async () => {
-            if (this._source && !this._isSourceDisconnected) {
+            if (this._source.close && !this._isSourceDisconnected) {
+                await Promise.allSettled(this._runningSaves);
                 await this._source.close();
                 this._isSourceDisconnected = true;
             }
         });
     }
-    /** @private Edits made before the queued save starts are all part of it */
-    _queueAutoSave() {
-        if (this._isAutoSaveQueued) {
-            return;
+    /** @private */
+    _autoSave() {
+        if (!this._source.canOverlapSaves) {
+            // Edits made before a queued save starts are all part of it
+            if (this._isAutoSaveQueued) {
+                return;
+            }
+            this._isAutoSaveQueued = true;
+            // Runs right before the save that is queued below
+            this._enqueue(async () => {
+                this._isAutoSaveQueued = false;
+            });
         }
-        this._isAutoSaveQueued = true;
-        this._enqueue(() => {
-            this._isAutoSaveQueued = false;
-            return this._saveToSource(true);
-        }).catch(() => {
+        this.packFile(null, { force: true }).catch(() => {
             // Already reported by the save-error event
         });
     }
-    /** @private @param {boolean} force @returns {Promise<string>} */
-    async _saveToSource(force) {
+    /** @private @param {string?} [outputFilePath] @param {SaveOptions} [options] @returns {Promise<string>} */
+    _startSave(outputFilePath, options) {
+        const save = this._save(outputFilePath, options).finally(() =>
+            this._runningSaves.delete(save)
+        );
+        this._runningSaves.add(save);
+        return save;
+    }
+    /** @private @param {string?} [outputFilePath] @param {SaveOptions} [options] @returns {Promise<string>} */
+    async _save(outputFilePath, options) {
         this.emit('saving');
+        const destination = outputFilePath || this.filePath;
+        const { tables } = this;
+        let editCount;
         try {
             this._assertSourceIsConnected();
-            const changes = collectSourceChanges(
-                this._editedTables,
-                this._pristineContents
-            );
-            if (changes.length > 0) {
-                await this._source.write(changes, { force, file: this });
-                changes.forEach(({ offset, data }) =>
-                    data.copy(this._pristineContents, offset)
-                );
-            }
-            // Edits made during the write are not in the source yet, so their tables stay changed
-            this._editedTables.forEach((table) => {
-                if (!hasSourceChanges(table, this._pristineContents)) {
-                    clearChangedFlags(table);
-                    this._editedTables.delete(table);
-                }
+            const save = this._source.save(this, {
+                path: outputFilePath || null,
+                sync: options?.sync ?? false,
+                force: options?.force ?? false
             });
+            // The source took its edits before it returned, so later ones aren't part of this save
+            editCount = this._editCount;
+            await save;
         } catch (err) {
             this.emit('save-error', err);
             throw err;
         }
+        // A file can be saved during a refresh. After that, this save says nothing about the new tables
+        if (this.tables === tables && isSamePath(destination, this.filePath)) {
+            this._markSaved(editCount);
+        }
         this.emit('saved');
         return 'saved';
     }
+    /** @private @param {number} editCount */
+    _markSaved(editCount) {
+        this._savedEditCount = editCount;
+        this._editedTables.forEach((lastEdit, table) => {
+            if (lastEdit <= editCount) {
+                clearChangedFlags(table);
+                this._editedTables.delete(table);
+            }
+        });
+    }
     /**
      *
-     * @param {string?} [outputFilePath] not supported with a source
-     * @param {{ sync?: boolean, force?: boolean }} [options] `sync` only applies to files and `force` only to sources
+     * @param {string?} [outputFilePath] a source can reject this
+     * @param {SaveOptions} [options]
      * @returns {Promise<string>}
      */
     save(outputFilePath, options) {
@@ -435,86 +439,13 @@ class FranchiseFile extends EventEmitter {
     /**
      *
      * @param {string?} [outputFilePath]
-     * @param {{ sync?: boolean, force?: boolean }} [options]
+     * @param {SaveOptions} [options]
      * @returns {Promise<string>}
      */
     packFile(outputFilePath, options) {
-        if (this._source) {
-            if (outputFilePath) {
-                return Promise.reject(
-                    new FranchiseSourceError(
-                        'SAVE_PATH_NOT_SUPPORTED',
-                        'A franchise opened from a source can only be saved back to that source.'
-                    )
-                );
-            }
-            return this._enqueue(() =>
-                this._saveToSource(options?.force ?? false)
-            );
-        }
-        // refresh() waits for these
-        const save = this._saveToFile(outputFilePath, options).finally(() =>
-            this._fileSaves.delete(save)
-        );
-        this._fileSaves.add(save);
-        return save;
-    }
-    /** @private @param {string?} outputFilePath @param {{ sync?: boolean }} [options] @returns {Promise<string>} */
-    _saveToFile(outputFilePath, options) {
-        const that = this;
-        this.emit('saving');
-        return new Promise((resolve, reject) => {
-            // Disable save on change while generating unpacked contents
-            const saveOnChangeEnabled = that.settings.saveOnChange;
-            that.settings.saveOnChange = false;
-
-            this.unpackedFileContents =
-                this.strategy.file.generateUnpackedContents(
-                    this.tables,
-                    this.unpackedFileContents
-                );
-            const editCount = this._editCount;
-            let destination = outputFilePath ? outputFilePath : this.filePath;
-            _packFile(this.unpackedFileContents, options).then((data) => {
-                let dataToSave;
-                try {
-                    dataToSave = this.strategy.file.postPackFile(
-                        this.packedFileContents,
-                        data
-                    );
-                    if (options && options.sync) {
-                        _saveSync(destination, dataToSave);
-                    }
-                } catch (err) {
-                    postSaveActions(err);
-                    return;
-                }
-                if (options && options.sync) {
-                    postSaveActions();
-                } else {
-                    _save(destination, dataToSave, (err) => {
-                        postSaveActions(err);
-                    });
-                }
-            }, postSaveActions);
-            function postSaveActions(err) {
-                if (saveOnChangeEnabled) {
-                    // Re-enable save on change after packing
-                    that.settings.saveOnChange = true;
-                }
-                if (err) {
-                    reject(err);
-                    that.emit('save-error');
-                } else if (
-                    that.filePath &&
-                    path.resolve(destination) === path.resolve(that.filePath)
-                ) {
-                    that._savedEditCount = editCount;
-                }
-                resolve('saved');
-                that.emit('saved');
-            }
-        });
+        return this._source.canOverlapSaves
+            ? this._startSave(outputFilePath, options)
+            : this._enqueue(() => this._startSave(outputFilePath, options));
     }
     /**
      * @returns {Buffer}
@@ -731,14 +662,14 @@ async function createFromSource(filePath, settings) {
         throw new Error('Pass either a file path or a source, not both.');
     }
     const { source } = settings;
-    const openedSource = await source.open();
+    const openedContents = await source.open();
     try {
         return await waitUntilReady(
-            () => new FranchiseFile(null, settings, openedSource ?? {})
+            () => new FranchiseFile(null, settings, openedContents ?? {})
         );
     } catch (err) {
         try {
-            await source.close();
+            await source.close?.();
         } catch {
             // The first error explains what went wrong
         }
@@ -746,9 +677,15 @@ async function createFromSource(filePath, settings) {
     }
 }
 
-/** @param {Buffer} rawContents @param {FranchiseFileSettings} settings @returns {LoadedContents} */
-function loadFileContents(rawContents, settings) {
-    const type = getFileType(rawContents, settings);
+/** @param {SourceContents} opened @param {FranchiseFileSettings} settings @returns {LoadedContents} */
+function loadContents(opened, settings) {
+    const rawContents = opened?.contents;
+    if (!Buffer.isBuffer(rawContents)) {
+        throw invalidContentsError('The source did not return a Buffer.');
+    }
+    const type = opened.gameYear
+        ? getKnownType(opened, settings)
+        : getFileType(rawContents, settings);
     let expectedSchemaVersion = getSchemaMetadata(rawContents, type);
     let packedFileContents;
     let unpackedFileContents = rawContents;
@@ -779,36 +716,19 @@ function loadFileContents(rawContents, settings) {
     };
 }
 
-/** @param {SourceContents} opened @param {FranchiseFileSettings} settings @returns {LoadedContents} */
-function loadSourceContents(opened, settings) {
-    if (!Buffer.isBuffer(opened?.contents) || isCompressed(opened.contents)) {
-        throw new FranchiseSourceError(
-            'INVALID_CONTENTS',
+/** @param {SourceContents} opened @param {FranchiseFileSettings} settings @returns {FileType} */
+function getKnownType({ contents, gameYear, gameType }, settings) {
+    if (isCompressed(contents)) {
+        throw invalidContentsError(
             'The source did not return uncompressed franchise data.'
         );
     }
-    // Records are edited in place, which must not reach the source's own buffer
-    const contents = Buffer.from(opened.contents);
-    const type = {
+    return {
         format: Constants.FORMAT.FRANCHISE,
         compressed: false,
-        year: settings.gameYearOverride ?? opened.gameYear,
+        year: settings.gameYearOverride ?? gameYear,
         gameType:
-            settings.gameTypeOverride ??
-            opened.gameType ??
-            Constants.GAME_TYPE.MADDEN
-    };
-    let expectedSchemaVersion = getSchemaMetadata(contents, type);
-    if (type.year === 27) {
-        expectedSchemaVersion =
-            getSchemaMetadataFromTables(contents, type.year) ??
-            expectedSchemaVersion;
-    }
-    return {
-        rawContents: contents,
-        unpackedFileContents: contents,
-        type,
-        expectedSchemaVersion
+            settings.gameTypeOverride ?? gameType ?? Constants.GAME_TYPE.MADDEN
     };
 }
 
@@ -837,6 +757,34 @@ function applySchemas(tables, schemaList) {
     });
 }
 
+/** @param {FranchiseFileTable} table */
+function clearChangedFlags(table) {
+    // Saving a file already cleared everything
+    if (!table.isChanged) {
+        return;
+    }
+    table.isChanged = false;
+    [table.records, table.table2Records, table.table3Records].forEach(
+        (units) => {
+            units.forEach((unit) => {
+                if (unit.isChanged) {
+                    unit.isChanged = false;
+                }
+            });
+        }
+    );
+}
+
+/** @param {string?} a @param {string?} b @returns {boolean} */
+function isSamePath(a, b) {
+    return a === b || Boolean(a && b && path.resolve(a) === path.resolve(b));
+}
+
+/** @param {string} message */
+function invalidContentsError(message) {
+    return new FranchiseSourceError('INVALID_CONTENTS', message);
+}
+
 function unsavedChangesError() {
     return new FranchiseSourceError(
         'UNSAVED_CHANGES',
@@ -852,38 +800,6 @@ function unpackFile(data, type) {
     return zlib.inflateSync(data.slice(offset), {
         chunkSize: Constants.ZLIB_CHUNK_SIZE
     });
-}
-
-function _packFile(data, options) {
-    return new Promise((resolve, reject) => {
-        if (options && options.sync) {
-            const newData = zlib.deflateSync(data, {
-                windowBits: 15,
-                chunkSize: Constants.ZLIB_CHUNK_SIZE
-            });
-            resolve(newData);
-        } else {
-            zlib.deflate(
-                data,
-                {
-                    windowBits: 15,
-                    chunkSize: Constants.ZLIB_CHUNK_SIZE
-                },
-                function (err, newData) {
-                    if (err) reject(err);
-                    resolve(newData);
-                }
-            );
-        }
-    });
-}
-
-function _save(destination, packedContents, callback) {
-    fs.writeFile(destination, packedContents, callback);
-}
-
-function _saveSync(destination, packedContents) {
-    fs.writeFileSync(destination, packedContents);
 }
 
 /**

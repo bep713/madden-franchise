@@ -4,22 +4,29 @@ import path from 'path';
 import { expect } from 'chai';
 import FranchiseFile from '../../src/FranchiseFile.js';
 import { FranchiseSourceError } from '../../src/FranchiseSource.js';
+import { ChangeTracker } from '../../src/services/ChangeTracker.js';
 
 const UNCOMPRESSED_PATH = 'tests/data/26UNCOMPRESS.frt';
 const COMPRESSED_PATH = 'tests/data/CAREER-26COMPRESS';
 const PLAYER_TABLE_ID = 1612938518;
 const pristine = fs.readFileSync(UNCOMPRESSED_PATH);
 
-/** A source that keeps its franchise in a Buffer. */
+/** A source that keeps its franchise in a Buffer, and only writes what changed. */
 class BufferSource {
     constructor(contents = pristine) {
         this.contents = Buffer.from(contents);
         this.writes = [];
         this.calls = [];
         this.closeCount = 0;
+        this.loadCount = 0;
+        this.canResize = false;
     }
     read() {
-        return { contents: this.contents, gameYear: 26, gameType: 'madden' };
+        return {
+            contents: Buffer.from(this.contents),
+            gameYear: 26,
+            gameType: 'madden'
+        };
     }
     open() {
         this.calls.push('open');
@@ -28,6 +35,30 @@ class BufferSource {
     refresh() {
         this.calls.push('refresh');
         return this.read();
+    }
+    onLoaded(file) {
+        this.loadCount += 1;
+        this.tracker = new ChangeTracker(file);
+    }
+    async save(file, options) {
+        if (options.path) {
+            throw new FranchiseSourceError('NO_PATHS', 'no paths');
+        }
+        const collected = this.tracker.collect();
+        if (collected.length === 0) {
+            return;
+        }
+        if (!this.canResize && collected.some(({ isResized }) => isResized)) {
+            throw new FranchiseSourceError('NO_RESIZING', 'no resizing');
+        }
+        const changes = collected.flatMap(({ table, changes }) =>
+            changes.map((change) => ({
+                ...change,
+                offset: table.offset + change.offset
+            }))
+        );
+        await this.write(changes, { ...options, file });
+        this.tracker.markSaved(collected);
     }
     write(changes, options) {
         this.calls.push('write');
@@ -43,7 +74,16 @@ class BufferSource {
                 }
             });
         }
-        changes.forEach(({ offset, data }) => data.copy(this.contents, offset));
+        // From the end, because a resized table moves everything after it
+        [...changes]
+            .sort((a, b) => b.offset - a.offset)
+            .forEach(({ offset, expected, data }) => {
+                this.contents = Buffer.concat([
+                    this.contents.subarray(0, offset),
+                    data,
+                    this.contents.subarray(offset + expected.length)
+                ]);
+            });
     }
     close() {
         this.calls.push('close');
@@ -88,6 +128,13 @@ async function openSource(source = new BufferSource(), settings = {}) {
     await players.readRecords();
     const player = players.records.find((record) => !record.isEmpty);
     return { source, file, players, player };
+}
+
+/** Adds room for strings at the end of a table, so it stays valid. */
+function growTable({ data, header }) {
+    const grown = Buffer.concat([data, Buffer.alloc(8)]);
+    grown.writeUInt32BE(header.table2Length + 8, header.offsetStart - 44);
+    return grown;
 }
 
 /** Byte position of a record in the whole franchise. */
@@ -166,6 +213,55 @@ describe('Franchise source unit tests', function () {
                 await getCode(FranchiseFile.create(null, { source }))
             ).to.equal('INVALID_CONTENTS');
             expect(source.closeCount).to.equal(1);
+        });
+
+        it('rejects tables that run past the end', async () => {
+            const source = new BufferSource(pristine.subarray(0, 10000000));
+            expect(
+                await getCode(FranchiseFile.create(null, { source }))
+            ).to.equal('INVALID_CONTENTS');
+        });
+
+        it('rejects compressed contents with a game year', async () => {
+            const source = {
+                open: () => ({
+                    contents: fs.readFileSync(COMPRESSED_PATH),
+                    gameYear: 26
+                })
+            };
+            expect(
+                await getCode(FranchiseFile.create(null, { source }))
+            ).to.equal('INVALID_CONTENTS');
+        });
+
+        it('detects and unpacks a save without a game year', async () => {
+            const contents = fs.readFileSync(COMPRESSED_PATH);
+            const { file, player } = await openSource({
+                open: () => ({ contents })
+            });
+            const fromFile = await FranchiseFile.create(COMPRESSED_PATH);
+            expect(file.type).to.eql(fromFile.type);
+            expect(file.expectedSchemaVersion).to.eql(
+                fromFile.expectedSchemaVersion
+            );
+            expect(file.packedFileContents).to.equal(contents);
+            expect(
+                file.unpackedFileContents.equals(fromFile.unpackedFileContents)
+            ).to.equal(true);
+            expect(player.FirstName).to.be.a('string');
+        });
+
+        it('calls onLoaded with unpacked contents, before anything is parsed', async () => {
+            const loaded = [];
+            await openSource({
+                open: () => ({ contents: fs.readFileSync(COMPRESSED_PATH) }),
+                onLoaded: ({ unpackedFileContents, tables }) =>
+                    loaded.push({
+                        start: unpackedFileContents.toString('latin1', 0, 4),
+                        tables
+                    })
+            });
+            expect(loaded).to.eql([{ start: 'FrTk', tables: undefined }]);
         });
     });
 
@@ -382,21 +478,111 @@ describe('Franchise source unit tests', function () {
             expect(players.isChanged).to.equal(false);
         });
 
-        it('rejects a changed table size', async () => {
+        it('lets the source reject a changed table size', async () => {
             const { source, file, players } = await openSource();
             await players.replaceRawData(
                 Buffer.concat([players.data, Buffer.alloc(4)])
             );
-            expect(await getCode(file.save())).to.equal('SIZE_CHANGED');
+            expect(await getCode(file.save())).to.equal('NO_RESIZING');
             expect(source.writes).to.eql([]);
             expect(await getCode(file.refresh())).to.equal('UNSAVED_CHANGES');
         });
 
-        it('rejects a save path', async () => {
-            const { file } = await openSource();
-            expect(await getCode(file.save('some-file'))).to.equal(
-                'SAVE_PATH_NOT_SUPPORTED'
+        it('lets the source save a changed table size', async () => {
+            const { source, file, players, player } = await openSource();
+            source.canResize = true;
+            const originalSize = players.data.length;
+            await players.replaceRawData(growTable(players), true);
+            await file.save();
+            const [change] = source.writes[0].changes;
+            expect(source.writes[0].changes).to.have.lengthOf(1);
+            expect(change.offset).to.equal(players.offset);
+            expect(change.expected).to.have.lengthOf(originalSize);
+            expect(change.data).to.have.lengthOf(originalSize + 8);
+            expect(source.contents).to.have.lengthOf(pristine.length + 8);
+
+            // The next save only has the next edit, compared with the resized table
+            players.records[player.index].FirstName = 'Al';
+            await file.save();
+            expect(source.writes[1].changes).to.have.lengthOf(1);
+            expect(source.writes[1].changes[0].data.length).to.be.below(100);
+        });
+
+        it('resizes a table if a string no longer fits, like a file save', async () => {
+            const { source, file, players, player } = await openSource();
+            source.canResize = true;
+            const fromFile = await FranchiseFile.create(UNCOMPRESSED_PATH, {
+                gameYearOverride: 26
+            });
+            const filePlayers = fromFile.getTableByUniqueId(PLAYER_TABLE_ID);
+            await filePlayers.readRecords();
+            [player, filePlayers.records[player.index]].forEach((record) => {
+                const string = record.getFieldByKey('FirstName');
+                string.secondTableField.offset = players.header.table2Length;
+                record.FirstName = 'Al';
+            });
+            await file.save();
+            const [change] = source.writes[0].changes;
+            expect(change.data.length).to.be.above(change.expected.length);
+            expect(change.data.equals(filePlayers.hexData)).to.equal(true);
+        });
+
+        it('refreshes and reopens with a table that grew', async () => {
+            const { source, file, players: table } = await openSource();
+            source.canResize = true;
+            const grown = growTable(table);
+            await table.replaceRawData(grown);
+            await file.save();
+            await file.refresh();
+
+            const reopened = await openSource(
+                new BufferSource(source.contents)
             );
+            const tableCount = reopened.file.tables.length;
+            for (const opened of [file, reopened.file]) {
+                expect(opened.tables).to.have.lengthOf(tableCount);
+                const players = opened.getTableByUniqueId(PLAYER_TABLE_ID);
+                expect(players.data.equals(grown)).to.equal(true);
+                await players.readRecords();
+                expect(players.records[0].FirstName).to.be.a('string');
+            }
+        });
+
+        it('passes a save path to the source, which can reject it', async () => {
+            const { file } = await openSource();
+            expect(await getCode(file.save('some-file'))).to.equal('NO_PATHS');
+        });
+
+        it('keeps edits pending after a save to a path', async () => {
+            const paths = [];
+            const { file, players, player } = await openSource({
+                open: () => new BufferSource().read(),
+                save: (_file, { path }) => paths.push(path)
+            });
+            player.FirstName = 'Al';
+            await file.save('some-file');
+            expect(players.isChanged).to.equal(true);
+            expect(await getCode(file.refresh())).to.equal('UNSAVED_CHANGES');
+            await file.save();
+            expect(players.isChanged).to.equal(false);
+            expect(paths).to.eql(['some-file', null]);
+        });
+
+        it('runs saves at the same time if the source can overlap them', async () => {
+            const gate = deferred();
+            let started = 0;
+            const { file } = await openSource({
+                canOverlapSaves: true,
+                open: () => new BufferSource().read(),
+                save: () => {
+                    started += 1;
+                    return gate.promise;
+                }
+            });
+            const saves = [file.save(), file.save()];
+            expect(started).to.equal(2);
+            gate.resolve();
+            await Promise.all(saves);
         });
     });
 
@@ -479,6 +665,43 @@ describe('Franchise source unit tests', function () {
             expect(source.writes).to.have.length(2);
         });
 
+        it('calls onLoaded only for refreshes that were accepted', async () => {
+            const { source, file, player } = await openSource();
+            expect(source.loadCount).to.equal(1);
+            const refresh = pauseNext(source, 'refresh');
+            const result = getCode(file.refresh());
+            await refresh.started;
+            player.FirstName = 'Al';
+            refresh.finish();
+            expect(await result).to.equal('UNSAVED_CHANGES');
+            expect(source.loadCount).to.equal(1);
+
+            await file.refresh({ discardChanges: true });
+            expect(source.loadCount).to.equal(2);
+        });
+
+        it('counts a value that was changed back as an unsaved edit', async () => {
+            const { source, file, player } = await openSource();
+            const original = player.AwarenessRating;
+            player.AwarenessRating = original === 50 ? 51 : 50;
+            player.AwarenessRating = original;
+            expect(await getCode(file.refresh())).to.equal('UNSAVED_CHANGES');
+            await file.save();
+            expect(source.writes).to.eql([]);
+            await file.refresh();
+        });
+
+        it('stays connected if the source has no close()', async () => {
+            const { file } = await openSource({
+                open: () => new BufferSource().read(),
+                refresh: () => new BufferSource().read(),
+                save: () => {}
+            });
+            await file.disconnectSource();
+            await file.save();
+            await file.refresh();
+        });
+
         it('handles added and removed tables', async () => {
             const { source, file } = await openSource();
             const count = file.tables.length;
@@ -526,7 +749,7 @@ describe('Franchise source unit tests', function () {
     });
 });
 
-describe('Refreshing a file', function () {
+describe('Saving and refreshing a file', function () {
     this.timeout(20000);
     let directory;
     let filePath;
@@ -549,6 +772,57 @@ describe('Refreshing a file', function () {
         await players.readRecords(['FirstName']);
         return players.records[0];
     }
+
+    it('keeps later edits out of a save that is still running', async () => {
+        const { file, player } = await open();
+        const paths = ['A', 'B'].map((name) => path.join(directory, name));
+        player.FirstName = 'Al';
+        const first = file.save(paths[0]);
+        player.FirstName = 'Bo';
+        await Promise.all([first, file.save(paths[1])]);
+        const names = await Promise.all(
+            paths.map(async (savedPath) => {
+                const saved = await FranchiseFile.create(savedPath);
+                return (await readPlayer(saved)).FirstName;
+            })
+        );
+        expect(names).to.eql(['Al', 'Bo']);
+    });
+
+    [false, true].forEach((sync) => {
+        it(`emits only save-error if a save fails (sync: ${sync})`, async () => {
+            const { file } = await open();
+            const events = [];
+            file.on('saved', () => events.push('saved'));
+            file.on('save-error', (err) => events.push(err.code));
+            const missing = path.join(directory, 'missing', 'CAREER');
+            expect(await getCode(file.save(missing, { sync }))).to.equal(
+                'ENOENT'
+            );
+            expect(events).to.eql(['ENOENT']);
+        });
+    });
+
+    it('reports a failed autosave only through save-error', async () => {
+        const { file, player } = await open();
+        const unhandled = [];
+        const onUnhandled = (err) => unhandled.push(err);
+        process.on('unhandledRejection', onUnhandled);
+        try {
+            file.filePath = path.join(directory, 'missing', 'CAREER');
+            file.settings.saveOnChange = true;
+            const failed = new Promise((resolve) =>
+                file.on('save-error', resolve)
+            );
+            player.FirstName = 'Al';
+            expect((await failed).code).to.equal('ENOENT');
+            await new Promise((resolve) => setImmediate(resolve));
+            expect(unhandled).to.eql([]);
+            expect(file.settings.saveOnChange).to.equal(true);
+        } finally {
+            process.off('unhandledRejection', onUnhandled);
+        }
+    });
 
     it('picks up changes on disk', async () => {
         const { file } = await open();
