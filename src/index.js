@@ -6,6 +6,7 @@ import FranchiseFileSettings from './FranchiseFileSettings.js';
 import FranchiseFileTable2Field from './FranchiseFileTable2Field.js';
 import FranchiseFileTable3Field from './FranchiseFileTable3Field.js';
 import FranchiseSchema from './FranchiseSchema.js';
+import { FranchiseSourceError } from './FranchiseSource.js';
 import FranchiseEnum from './FranchiseEnum.js';
 import FranchiseEnumValue from './FranchiseEnumValue.js';
 import utilService from './services/utilService.js';
@@ -29,6 +30,7 @@ export {
     FranchiseFileTable2Field,
     FranchiseFileTable3Field,
     FranchiseSchema,
+    FranchiseSourceError,
     generateSchemaV2,
     IsonProcessor,
     readChviRecord,

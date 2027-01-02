@@ -10,6 +10,7 @@
  * @property {boolean?} [autoParse]
  * @property {boolean?} [autoUnempty]
  * @property {string?} [gameTypeOverride]
+ * @property {import('./FranchiseSource.js').FranchiseSource?} [source] only used by FranchiseFile.create()
  */
 class FranchiseFileSettings {
     /** @param {SettingsParam} settings */

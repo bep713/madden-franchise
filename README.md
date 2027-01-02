@@ -91,6 +91,9 @@ If your project still uses CommonJS, you will need to use v3.8.0 or older.
 
       // GAME TYPE OVERRIDE - use to override the game type (Madden or CFB) to adjust schema picker and strategy logic. Helpful for FTC files and other files that can't auto-detect game type accurately. Supported values: 'madden' | 'college'.
       gameTypeOverride: string
+
+      // SOURCE - open a franchise from somewhere other than a file. Only works with FranchiseFile.create(null, { source }). See "Sources" below.
+      source: FranchiseSource
     }
 
 #### Terminology
@@ -142,8 +145,10 @@ Represents the file as a whole. Contains metadata, list of tables, and allows sa
 | Function name | Description |
 | ------------- | ----------- |
 | parse() | read all tables and schemas. This is done automatically unless disabled in settings |
-| save(output) | will re-pack and save the file. If output is omitted, it will overwrite the currently opened file. |
-| packFile(output) | same as save method. |
+| save(output, options) | will re-pack and save the file. If output is omitted, it will overwrite the currently opened file. |
+| packFile(output, options) | same as save method. |
+| refresh({ discardChanges }) | (Promise) reads the file or source again. Table and record objects are replaced, so look tables up again and call `readRecords()` on them. Rejects with the code `UNSAVED_CHANGES` if there are unsaved edits, unless `discardChanges` is true. If reading fails, the current data stays in place. |
+| disconnectSource() | (Promise) disconnects from the source. Does nothing for files. |
 | getTableByUniqueId(id) | **(Best way to find a table)** returns the table by its globally unique id. These ids do not change between game years and schema versions. |
 | getTableByName(name) | returns the first table matching the name. There can be multiple tables with the same name. |
 | getAllTablesByName(name) | returns a list of all tables matching the name. |
@@ -160,6 +165,23 @@ Represents the file as a whole. Contains metadata, list of tables, and allows sa
 | change | emitted after any table has changed (returns changed table as second argument) |
 | saving | emitted just before the file is saved |
 | saved | emitted after the file was saved successfully |
+| save-error | emitted when a save fails. With a source, the error is passed as an argument |
+
+##### Sources
+A source supplies franchise data from somewhere other than a file, such as a running game. Open one with `FranchiseFile.create(null, { source })`. Everything else works the same as with a file, except:
+- `save()` sends only the changed bytes to the source. `save(path)` rejects with `SAVE_PATH_NOT_SUPPORTED`.
+- If the source no longer holds the bytes that were last read, it can reject the save. Use `save(null, { force: true })` to overwrite them. `saveOnChange` always forces.
+- If a save fails, the edits stay pending and the next save tries them again.
+- Edits can't change the size of a table. Saving one that does rejects with `SIZE_CHANGED`.
+
+A source is an object with these methods. Each can return its value or a promise.
+
+| Method | Description |
+| ------ | ----------- |
+| open() | returns `{ contents, gameYear, gameType }`, where `contents` is a Buffer of the uncompressed franchise data |
+| refresh() | same as `open()`, called by `franchise.refresh()` |
+| write(changes, { force, file }) | writes `changes`, a list of `{ offset, expected, data }` with offsets into `contents`. Should write everything or nothing. To reject an edit, throw a `FranchiseSourceError(code, message, details)` |
+| close() | called by `disconnectSource()`, and if the data from `open()` can't be parsed |
 
   
 ### FranchiseFileTable
