@@ -91,6 +91,9 @@ If your project still uses CommonJS, you will need to use v3.8.0 or older.
 
       // GAME TYPE OVERRIDE - use to override the game type (Madden or CFB) to adjust schema picker and strategy logic. Helpful for FTC files and other files that can't auto-detect game type accurately. Supported values: 'madden' | 'college'.
       gameTypeOverride: string
+
+      // SOURCE - open a franchise from somewhere other than a file. Only works with FranchiseFile.create(null, { source }). See "Sources" below.
+      source: FranchiseSource
     }
 
 #### Terminology
@@ -142,8 +145,10 @@ Represents the file as a whole. Contains metadata, list of tables, and allows sa
 | Function name | Description |
 | ------------- | ----------- |
 | parse() | read all tables and schemas. This is done automatically unless disabled in settings |
-| save(output) | will re-pack and save the file. If output is omitted, it will overwrite the currently opened file. |
-| packFile(output) | same as save method. |
+| save(output, options) | will re-pack and save the file. If output is omitted, it will overwrite the currently opened file. Options: `sync` writes the file before `save()` returns (files only), `force` is for sources (see "Sources" below). |
+| packFile(output, options) | same as save method. |
+| refresh({ discardChanges }) | (Promise) reads the file or source again. Table and record objects are replaced, so look tables up again and call `readRecords()` on them. Rejects with the code `UNSAVED_CHANGES` if there are unsaved edits, unless `discardChanges` is true. If reading fails, the current data stays in place. |
+| disconnectSource() | (Promise) disconnects from the source. Does nothing for files, and for sources without `close()`. |
 | getTableByUniqueId(id) | **(Best way to find a table)** returns the table by its globally unique id. These ids do not change between game years and schema versions. |
 | getTableByName(name) | returns the first table matching the name. There can be multiple tables with the same name. |
 | getAllTablesByName(name) | returns a list of all tables matching the name. |
@@ -159,7 +164,53 @@ Represents the file as a whole. Contains metadata, list of tables, and allows sa
 | ready | emitted when the tables and schemas have been parsed and the file is ready |
 | change | emitted after any table has changed (returns changed table as second argument) |
 | saving | emitted just before the file is saved |
-| saved | emitted after the file was saved successfully |
+| saved | emitted after the file was saved successfully. Not emitted if the save failed |
+| save-error | emitted when a save fails, with the error as an argument |
+
+##### Sources
+A source supplies franchise data from somewhere other than a file, such as a running game. Open one with `FranchiseFile.create(null, { source })`. Everything else works the same as with a file, except:
+- The source decides what it can save. It can reject a save path, or edits that it doesn't support, such as ones that change the size of a table.
+- If a save fails, the edits stay pending and the next save tries them again.
+- A source can reject a save if its data has changed since it was last read. Use `save(null, { force: true })` to overwrite it. `saveOnChange` always forces.
+- Saves wait for each other, and `saveOnChange` combines edits into one save, unless the source sets `canOverlapSaves`.
+- `sync` is only a hint. Saves can still finish after `save()` returned.
+- Incomplete data is rejected with the code `INVALID_CONTENTS`. Some damaged files can still be opened.
+
+Errors from the library have a `code`:
+
+| Code | Description |
+| ---- | ----------- |
+| UNSAVED_CHANGES | `refresh()` was called with unsaved edits, or an edit was made during the refresh |
+| INVALID_CONTENTS | the source returned unusable data, or a refresh read incomplete data |
+| SOURCE_DISCONNECTED | `save()` or `refresh()` was called after `disconnectSource()` |
+
+A source can add its own codes.
+
+A source is an object with these members. Every method except `onLoaded` can return its value or a promise.
+
+| Member | Description |
+| ------ | ----------- |
+| open() | returns `{ contents, gameYear, gameType }`, where `contents` is a Buffer that the library edits in place from then on. Return a copy if the source needs the original. With `gameYear`, `contents` has to be uncompressed. Without it, the library detects the game and unpacks the data, as it does for files |
+| refresh(franchise) | same as `open()`, called by `franchise.refresh()` |
+| save(franchise, { path, sync, force }) | saves every edit or, as far as possible, none of them. `path` is null unless one was passed to `franchise.save()`. `sync` asks to save without giving up control, if the source can. Has to take what it needs from `franchise` before its first `await`, because later edits belong to the next save. To reject a save, throw a `FranchiseSourceError(code, message, details)` |
+| onLoaded(franchise) | (optional) the contents of `open()` or `refresh()` are in use now and have no edits yet. After `open()`, the tables aren't parsed yet. A refresh can be discarded after `refresh()` returned, so reset anything that depends on the contents here |
+| close() | (optional) called by `disconnectSource()`, and if the data from `open()` can't be parsed |
+| canOverlapSaves | (optional) `true` starts every save right away, even if another one is still running |
+
+To save only what changed, use a `ChangeTracker`:
+
+    import { ChangeTracker } from 'madden-franchise';
+
+    onLoaded(franchise) {
+      this.tracker = new ChangeTracker(franchise);
+    }
+    async save(franchise, { force }) {
+      const edits = this.tracker.collect(); // before the first await
+      await this.write(edits, force);
+      this.tracker.markSaved(edits); // only if everything was written
+    }
+
+`collect()` returns a list of `{ table, isResized, changes }`. Each change is `{ offset, expected, data }`: an offset into the table, the bytes that were last read or saved, and the new bytes. Numbers are collected as whole 4-byte words and strings as whole slots. If the size of a table changed, `isResized` is true and the only change holds the whole old and new table.
 
   
 ### FranchiseFileTable

@@ -1,16 +1,20 @@
-import fs from 'fs';
+import path from 'path';
 import zlib from 'zlib';
 import Constants from './Constants.js';
 import events from 'events';
+import { fileURLToPath } from 'url';
 import FranchiseSchema from './FranchiseSchema.js';
 import utilService from './services/utilService.js';
 import FranchiseFileTable from './FranchiseFileTable.js';
 import StrategyPicker from './strategies/StrategyPicker.js';
 import FranchiseFileSettings from './FranchiseFileSettings.js';
 import schemaPickerService from './services/schemaPicker.js';
+import { FranchiseSourceError } from './FranchiseSource.js';
+import FileSource from './sources/FileSource.js';
 
 const EventEmitter = events.EventEmitter;
 const COMPRESSED_DATA_OFFSET = 0x52;
+const UNCOMPRESSED_HEADER_SIZE = 0x30;
 /**
  * @typedef {Object} AssetTable
  * @property {number} assetId
@@ -26,222 +30,459 @@ const COMPRESSED_DATA_OFFSET = 0x52;
  * @typedef {import('./strategies/StrategyPicker.js').TableStrategy} TableStrategy
  * @typedef {import('./strategies/StrategyPicker.js').Table2FieldStrategy} Table2FieldStrategy
  * @typedef {import('./strategies/StrategyPicker.js').Table3FieldStrategy} Table3FieldStrategy
+ * @typedef {import('./FranchiseSource.js').FranchiseSource} FranchiseSource
+ * @typedef {import('./FranchiseSource.js').SourceContents} SourceContents
+ */
+/**
+ * @typedef {Object} SaveOptions
+ * @property {boolean} [sync] write the file before `save()` returns. Other sources can ignore this
+ * @property {boolean} [force] overwrite changes that the source made since it was last read. Files
+ * are always overwritten
+ */
+/**
+ * Franchise data that has been read and identified, but not parsed yet
+ * @typedef {Object} LoadedContents
+ * @property {Buffer} rawContents
+ * @property {Buffer?} [packedFileContents]
+ * @property {Buffer} unpackedFileContents
+ * @property {FileType} type
+ * @property {SchemaMetadata} expectedSchemaVersion
  */
 class FranchiseFile extends EventEmitter {
     /**
      *
-     * @param {string} filePath
-     * @param {FranchiseFileSettings?} [settings]
+     * @param {string?} filePath null when `settings.source` is used
+     * @param {import('./FranchiseFileSettings.js').SettingsParam?} [settings]
      * @returns {Promise<FranchiseFile>}
      */
     static create(filePath, settings) {
-        return new Promise((resolve, reject) => {
-            const file = new FranchiseFile(filePath, settings);
-            if (file.settings.autoParse) {
-                file.on('ready', () => resolve(file));
-                file.on('error', (err) => reject(err));
-            } else {
-                resolve(file);
-            }
-        });
+        if (settings?.source) {
+            return createFromSource(filePath, settings);
+        }
+        return waitUntilReady(() => new FranchiseFile(filePath, settings));
     }
     /**
      *
      * @param {string} filePath
      * @param {FranchiseFileSettings} settings
+     * @param {SourceContents} [openedContents] internal: what `settings.source` returned. Use create() instead
      */
-    constructor(filePath, settings) {
+    constructor(filePath, settings, openedContents) {
         super();
+        if (settings?.source && !openedContents) {
+            throw new Error(
+                'The source setting only works with FranchiseFile.create(null, { source }).'
+            );
+        }
         /** @private @type {FranchiseFileSettings} */
         this._settings = new FranchiseFileSettings(settings);
         this.isLoaded = false;
+        // The source is kept here, because updating the settings would drop it
+        /** @private @type {FranchiseSource | FileSource} */
+        this._source = openedContents ? settings.source : new FileSource();
+        /** @private */
+        this._isSourceDisconnected = false;
+        /** @private Damaged files could always be opened, so only other sources are checked */
+        this._isFirstParseStrict = Boolean(openedContents);
+        /** @private @type {Map<FranchiseFileTable, number>} Unsaved tables, with `_editCount` after their last edit */
+        this._editedTables = new Map();
+        /** @private @type {Promise<void>} Runs refreshes and most saves one at a time */
+        this._queue = Promise.resolve();
+        /** @private */
+        this._isAutoSaveQueued = false;
+        /** @private @type {Set<Promise<string>>} Saves that have started */
+        this._runningSaves = new Set();
+        /** @private */
+        this._startedSaveCount = 0;
+        // Table isChanged flags are cleared before a file is written, even if the write fails,
+        // so they can't tell whether the file on disk is up to date
+        /** @private */
+        this._editCount = 0;
+        /** @private */
+        this._savedEditCount = 0;
+        /** @private @type {Map<FranchiseFileTable, function(): void>} */
+        this._tableListeners = new Map();
         if (Array.isArray(filePath)) {
             /** @private @type {string} */
             this._filePath = filePath[0];
         } else {
             this._filePath = filePath;
         }
-        /** @private @type {Buffer} */
-        this._rawContents = fs.readFileSync(filePath);
-        /** @private @type {FileType} */
-        this._type = getFileType(this._rawContents, this._settings);
-        /** @private @type {number} */
-        this._gameYear = this._type.year;
-        /** @private @type {string} */
-        this._gameType = this._type.gameType;
-        /** @private @type {SchemaMetadata} */
-        this._expectedSchemaVersion = getSchemaMetadata(
-            this.rawContents,
-            this._type
+        this._setContents(
+            loadContents(
+                openedContents ?? this._source.openSync(this._filePath),
+                this._settings
+            )
         );
-        if (this._type.compressed) {
-            /** @type {Buffer} */
-            this.packedFileContents = this._rawContents;
-            /** @type {Buffer} */
-            this.unpackedFileContents = unpackFile(
-                this._rawContents,
-                this._type
-            );
-            if (this._type.format === Constants.FORMAT.FRANCHISE_COMMON) {
-                const newType = getFileType(
-                    this.unpackedFileContents,
-                    this._settings
-                );
-                this._type.year = newType.year;
-                this._type.gameType = newType.gameType;
-                this._gameYear = this._type.year;
-                this._gameType = this._type.gameType;
-                this._expectedSchemaVersion = getSchemaMetadata(
-                    this.unpackedFileContents,
-                    newType
-                );
-            }
-        } else {
-            this.unpackedFileContents = this._rawContents;
-        }
-        if (this._gameYear === 27) {
-            this._expectedSchemaVersion =
-                getSchemaMetadataFromTables(
-                    this.unpackedFileContents,
-                    this._gameYear
-                ) ?? this._expectedSchemaVersion;
-        }
+        this._source.onLoaded?.(this);
         if (this._settings.autoParse) {
             this.parse();
         }
     }
+    /** @private @param {LoadedContents} loaded */
+    _setContents(loaded) {
+        /** @private @type {Buffer} */
+        this._rawContents = loaded.rawContents;
+        /** @private @type {FileType} */
+        this._type = loaded.type;
+        /** @private @type {number} */
+        this._gameYear = loaded.type.year;
+        /** @private @type {string} */
+        this._gameType = loaded.type.gameType;
+        /** @private @type {SchemaMetadata} */
+        this._expectedSchemaVersion = loaded.expectedSchemaVersion;
+        /** @type {Buffer} */
+        this.packedFileContents = loaded.packedFileContents;
+        /** @type {Buffer} */
+        this.unpackedFileContents = loaded.unpackedFileContents;
+    }
     /**
-     * @returns {Promise<void>}
+     * Reads all tables and schemas. Emits `ready` or `error` when done.
      */
     parse() {
-        const that = this;
         this.strategy = StrategyPicker.pick(this.type);
-        let schemaPromise = new Promise((resolve, reject) => {
-            const schemaMeta = this.settings.schemaOverride
-                ? this.settings.schemaOverride
-                : this.expectedSchemaVersion;
-            const schemaPath =
-                this.settings.schemaOverride &&
-                this.settings.schemaOverride.path
-                    ? this.settings.schemaOverride.path
-                    : schemaPickerService.pick(
-                          this._gameYear,
-                          schemaMeta.major,
-                          schemaMeta.minor,
-                          this.settings,
-                          this._gameType
-                      ).path;
-            try {
-                this.schemaList = new FranchiseSchema(schemaPath, {
-                    extraSchemas: this.settings.extraSchemas,
-                    fileMap: this.settings.schemaFileMap,
-                    useNewSchemaGeneration: this.settings.useNewSchemaGeneration
-                });
-                this.schemaList.on('schemas:done', () => {
-                    resolve();
-                });
-                this.schemaList.evaluate();
-            } catch (err) {
-                reject(err);
-            }
+        // A throw in any of these has to end up as an `error` event
+        const schemaPromise = new Promise((resolve) => {
+            const { schemaList, loaded } = this._loadSchema(
+                this._getSchemaPath(this._type, this._expectedSchemaVersion)
+            );
+            this.schemaList = schemaList;
+            resolve(loaded);
         });
-        let tablePromise = new Promise((resolve) => {
-            const assetTableOffset = this.unpackedFileContents.readUInt32BE(4);
-            const assetTableEntries =
-                this.unpackedFileContents.readUInt32BE(36);
-            const tableOffsetStart = assetTableOffset + assetTableEntries * 8;
-            let currentOffset = tableOffsetStart;
-
+        const tablePromise = new Promise((resolve) => {
             /** @type {Array<FranchiseFileTable>} */
-            this.tables = [];
-            while (currentOffset < this.unpackedFileContents.length - 8) {
-                const currentTableHeader = this.unpackedFileContents.slice(
-                    currentOffset,
-                    Math.min(
-                        currentOffset + 0x1000,
-                        this.unpackedFileContents.length
-                    ) // we don't truly know the header size at this point so read ahead to be safe
-                );
-                const header =
-                    this.strategy.table.parseHeader(currentTableHeader);
-                const tableEndOffset =
-                    currentOffset +
-                    (this.gameYear === 19 ? 0xe4 : 0xe8) +
-                    header.tableStoreLength +
-                    (header.isArray
-                        ? header.data1RecordCount * 4
-                        : header.numMembers * 4) +
-                    header.recordWords * 4 * header.data1RecordCount +
-                    (header.table2Length || 0) +
-                    (header.table3Length || 0);
-
-                const tableData = this.unpackedFileContents.slice(
-                    currentOffset,
-                    tableEndOffset
-                );
-                const newFranchiseTable = new FranchiseFileTable(
-                    tableData,
-                    currentOffset,
-                    this._gameYear,
-                    this.strategy,
-                    this.settings,
-                    this._gameType
-                );
-                newFranchiseTable.index = this.tables.length;
-                this.tables.push(newFranchiseTable);
-                newFranchiseTable.on('change', function () {
-                    this.isChanged = true;
-                    if (that.settings.saveOnChange) {
-                        that.packFile();
-                    }
-                    that.emit('change', newFranchiseTable);
-                });
-
-                currentOffset = tableEndOffset;
-            }
+            this.tables = this._parseTables(
+                this.unpackedFileContents,
+                this._type,
+                this.strategy,
+                this._isFirstParseStrict
+            );
+            this.tables.forEach((table) => this._listenToTable(table));
             resolve();
         });
-        let assetTablePromise = new Promise((resolve) => {
+        const assetTablePromise = new Promise((resolve) => {
             /** @type {Array<AssetTable>} */
-            this.assetTable = [];
-            const assetTableOffset = this.unpackedFileContents.readUInt32BE(4);
-            const assetTableEntries =
-                this.unpackedFileContents.readUInt32BE(36);
-            let currentOffset = assetTableOffset;
-            for (let i = 0; i < assetTableEntries; i++) {
-                const assetId =
-                    this.unpackedFileContents.readUInt32BE(currentOffset);
-                const reference = this.unpackedFileContents.readUInt32BE(
-                    currentOffset + 4
-                );
-                this.assetTable.push({
-                    assetId: assetId,
-                    reference: reference
-                });
-                currentOffset += 8;
-            }
+            this.assetTable = parseAssetTable(this.unpackedFileContents);
             resolve();
         });
-        Promise.all([schemaPromise, tablePromise, assetTablePromise])
+        /** @private @type {Promise<void>} */
+        this._parsing = Promise.all([
+            schemaPromise,
+            tablePromise,
+            assetTablePromise
+        ])
             .then(() => {
-                that.tables.forEach((table) => {
-                    const schema = that.schemaList.getSchema(table.name);
-                    if (schema) {
-                        table.schema = schema;
-                    }
-                });
-                that.isLoaded = true;
-                that.emit('ready');
+                applySchemas(this.tables, this.schemaList);
+                this.isLoaded = true;
+                this.emit('ready');
             })
             .catch((err) => {
                 console.log(err);
-                that.emit('error', err);
+                this.emit('error', err);
             });
+    }
+    /** @private @param {FileType} type @param {SchemaMetadata} expectedSchemaVersion @returns {string} */
+    _getSchemaPath(type, expectedSchemaVersion) {
+        const schemaMeta = this.settings.schemaOverride
+            ? this.settings.schemaOverride
+            : expectedSchemaVersion;
+        return this.settings.schemaOverride && this.settings.schemaOverride.path
+            ? this.settings.schemaOverride.path
+            : schemaPickerService.pick(
+                  type.year,
+                  schemaMeta.major,
+                  schemaMeta.minor,
+                  this.settings,
+                  type.gameType
+              ).path;
+    }
+    /** @private @param {string} schemaPath @returns {{ schemaList: FranchiseSchema, loaded: Promise<void> }} */
+    _loadSchema(schemaPath) {
+        const schemaList = new FranchiseSchema(schemaPath, {
+            extraSchemas: this.settings.extraSchemas,
+            fileMap: this.settings.schemaFileMap,
+            useNewSchemaGeneration: this.settings.useNewSchemaGeneration
+        });
+        const loaded = new Promise((resolve) => {
+            schemaList.on('schemas:done', () => resolve());
+            schemaList.evaluate();
+        });
+        return { schemaList, loaded };
+    }
+    /**
+     * @private
+     * @param {Buffer} contents
+     * @param {FileType} type
+     * @param {import('./strategies/StrategyPicker.js').GameStrategy} strategy
+     * @param {boolean} isStrict throw if a table runs past the end of the contents
+     * @returns {Array<FranchiseFileTable>}
+     */
+    _parseTables(contents, type, strategy, isStrict) {
+        const tables = [];
+        const assetTableOffset = contents.readUInt32BE(4);
+        const assetTableEntries = contents.readUInt32BE(36);
+        let currentOffset = assetTableOffset + assetTableEntries * 8;
+        while (currentOffset < contents.length - 8) {
+            const currentTableHeader = contents.slice(
+                currentOffset,
+                Math.min(currentOffset + 0x1000, contents.length) // we don't truly know the header size at this point so read ahead to be safe
+            );
+            let header;
+            try {
+                header = strategy.table.parseHeader(currentTableHeader);
+            } catch (err) {
+                throw isStrict && err instanceof RangeError
+                    ? invalidContentsError(
+                          'The data ends inside a table header. It is incomplete or damaged.'
+                      )
+                    : err;
+            }
+            const tableEndOffset =
+                currentOffset +
+                (type.year === 19 ? 0xe4 : 0xe8) +
+                header.tableStoreLength +
+                (header.isArray
+                    ? header.data1RecordCount * 4
+                    : header.numMembers * 4) +
+                header.recordWords * 4 * header.data1RecordCount +
+                (header.table2Length || 0) +
+                (header.table3Length || 0);
+            if (isStrict && tableEndOffset > contents.length) {
+                throw invalidContentsError(
+                    `Table ${header.name} runs past the end of the data. The data is incomplete or damaged.`
+                );
+            }
+
+            const table = new FranchiseFileTable(
+                contents.slice(currentOffset, tableEndOffset),
+                currentOffset,
+                type.year,
+                strategy,
+                this.settings,
+                type.gameType
+            );
+            table.index = tables.length;
+            tables.push(table);
+            currentOffset = tableEndOffset;
+        }
+        return tables;
+    }
+    /** @private @param {FranchiseFileTable} table */
+    _listenToTable(table) {
+        const onChange = () => {
+            table.isChanged = true;
+            this._editCount += 1;
+            this._editedTables.set(table, this._editCount);
+            if (this.settings.saveOnChange) {
+                this._autoSave();
+            }
+            this.emit('change', table);
+        };
+        this._tableListeners.set(table, onChange);
+        table.on('change', onChange);
+    }
+    /**
+     * Reads the file or source again. Table and record objects are replaced, so look tables up again
+     * and call `readRecords()` on them afterwards.
+     * @param {{ discardChanges?: boolean }} [options] without `discardChanges`, rejects with the code
+     * `UNSAVED_CHANGES` if there are unsaved edits
+     * @returns {Promise<void>}
+     */
+    refresh(options) {
+        return this._enqueue(() =>
+            this._refresh(options?.discardChanges ?? false)
+        );
+    }
+    /** @private @param {boolean} discardChanges */
+    async _refresh(discardChanges) {
+        this._assertSourceIsConnected();
+        await this._parsing;
+        // Nothing on this object changes until everything has been read and parsed
+        const { loaded, editCount } = await this._readSource(discardChanges);
+        const strategy = StrategyPicker.pick(loaded.type);
+        const tables = this._parseTables(
+            loaded.unpackedFileContents,
+            loaded.type,
+            strategy,
+            true
+        );
+        const assetTable = parseAssetTable(loaded.unpackedFileContents);
+        const schemaPath = this._getSchemaPath(
+            loaded.type,
+            loaded.expectedSchemaVersion
+        );
+        let schemaList = this.schemaList;
+        if (schemaList?.path !== schemaPath) {
+            const newSchema = this._loadSchema(schemaPath);
+            await newSchema.loaded;
+            schemaList = newSchema.schemaList;
+        }
+        applySchemas(tables, schemaList);
+
+        if (!discardChanges && this._editCount !== editCount) {
+            throw unsavedChangesError();
+        }
+        // Edits to the old tables can't be saved anymore
+        this._tableListeners.forEach((listener, table) =>
+            table.removeListener('change', listener)
+        );
+        this._tableListeners.clear();
+        this._editedTables.clear();
+        this._savedEditCount = this._editCount;
+        this._setContents(loaded);
+        this.strategy = strategy;
+        this.schemaList = schemaList;
+        this.assetTable = assetTable;
+        this.tables = tables;
+        this.tables.forEach((table) => this._listenToTable(table));
+        this.isLoaded = true;
+        this._source.onLoaded?.(this);
+    }
+    /**
+     * Saves that can overlap aren't queued, so one can start while the source is being read. What was
+     * read can then be half-written, so it is read again.
+     * @private
+     * @param {boolean} discardChanges
+     * @returns {Promise<{ loaded: LoadedContents, editCount: number }>}
+     */
+    async _readSource(discardChanges) {
+        for (;;) {
+            while (this._runningSaves.size > 0) {
+                await Promise.allSettled(this._runningSaves);
+            }
+            if (!discardChanges && this._editCount !== this._savedEditCount) {
+                throw unsavedChangesError();
+            }
+            const editCount = this._editCount;
+            const saveCount = this._startedSaveCount;
+            try {
+                const loaded = loadContents(
+                    await this._source.refresh(this),
+                    this.settings
+                );
+                if (this._startedSaveCount === saveCount) {
+                    return { loaded, editCount };
+                }
+            } catch (err) {
+                if (this._startedSaveCount === saveCount) {
+                    throw err;
+                }
+            }
+        }
+    }
+    /** @private @template T @param {function(): Promise<T>} operation @returns {Promise<T>} */
+    _enqueue(operation) {
+        const result = this._queue.then(operation);
+        this._queue = result.then(
+            () => {},
+            () => {}
+        );
+        return result;
+    }
+    /** @private */
+    _assertSourceIsConnected() {
+        if (this._isSourceDisconnected) {
+            throw new FranchiseSourceError(
+                'SOURCE_DISCONNECTED',
+                'This franchise was disconnected from its source.'
+            );
+        }
+    }
+    /**
+     * Disconnects from the source. Does nothing for files, and for sources without `close()`.
+     * @returns {Promise<void>}
+     */
+    disconnectSource() {
+        return this._enqueue(async () => {
+            if (this._source.close && !this._isSourceDisconnected) {
+                await Promise.allSettled(this._runningSaves);
+                await this._source.close();
+                this._isSourceDisconnected = true;
+            }
+        });
+    }
+    /** @private */
+    _autoSave() {
+        if (!this._source.canOverlapSaves) {
+            // Edits made before a queued save starts are all part of it
+            if (this._isAutoSaveQueued) {
+                return;
+            }
+            this._isAutoSaveQueued = true;
+            // Runs right before the save that is queued below
+            this._enqueue(async () => {
+                this._isAutoSaveQueued = false;
+            });
+        }
+        this.packFile(null, { force: true }).catch(() => {
+            // Already reported by the save-error event
+        });
+    }
+    /** @private @param {string?} [outputFilePath] @param {SaveOptions} [options] @returns {Promise<string>} */
+    _startSave(outputFilePath, options) {
+        this._startedSaveCount += 1;
+        const save = this._save(outputFilePath, options).finally(() =>
+            this._runningSaves.delete(save)
+        );
+        this._runningSaves.add(save);
+        return save;
+    }
+    /** @private @param {string?} [outputFilePath] @param {SaveOptions} [options] @returns {Promise<string>} */
+    async _save(outputFilePath, options) {
+        this.emit('saving');
+        const destination = outputFilePath || this.filePath;
+        const { tables } = this;
+        let editCount;
+        try {
+            this._assertSourceIsConnected();
+            const save = this._source.save(this, {
+                path: outputFilePath || null,
+                sync: options?.sync ?? false,
+                force: options?.force ?? false
+            });
+            // The source took its edits before it returned, so later ones aren't part of this save
+            editCount = this._editCount;
+            await save;
+        } catch (err) {
+            this._emitSaveResult('save-error', err);
+            throw err;
+        }
+        // A file can be saved during a refresh. After that, this save says nothing about the new tables
+        if (this.tables === tables && isSamePath(destination, this.filePath)) {
+            this._markSaved(editCount);
+        }
+        this._emitSaveResult('saved');
+        return 'saved';
+    }
+    /**
+     * The result of a save doesn't depend on its listeners. If one throws, that is an uncaught exception
+     * @private
+     * @param {string} name
+     * @param {...*} args
+     */
+    _emitSaveResult(name, ...args) {
+        try {
+            this.emit(name, ...args);
+        } catch (err) {
+            queueMicrotask(() => {
+                throw err;
+            });
+        }
+    }
+    /** @private @param {number} editCount */
+    _markSaved(editCount) {
+        this._savedEditCount = editCount;
+        this._editedTables.forEach((lastEdit, table) => {
+            if (lastEdit <= editCount) {
+                clearChangedFlags(table);
+                this._editedTables.delete(table);
+            }
+        });
     }
     /**
      *
-     * @param {string} outputFilePath
-     * @param {object} options
+     * @param {string?} [outputFilePath] a source can reject this
+     * @param {SaveOptions} [options]
      * @returns {Promise<string>}
      */
     save(outputFilePath, options) {
@@ -249,51 +490,14 @@ class FranchiseFile extends EventEmitter {
     }
     /**
      *
-     * @param {string} outputFilePath
-     * @param {object} options
+     * @param {string?} [outputFilePath]
+     * @param {SaveOptions} [options]
      * @returns {Promise<string>}
      */
     packFile(outputFilePath, options) {
-        const that = this;
-        this.emit('saving');
-        return new Promise((resolve, reject) => {
-            // Disable save on change while generating unpacked contents
-            const saveOnChangeEnabled = that.settings.saveOnChange;
-            that.settings.saveOnChange = false;
-
-            this.unpackedFileContents =
-                this.strategy.file.generateUnpackedContents(
-                    this.tables,
-                    this.unpackedFileContents
-                );
-            let destination = outputFilePath ? outputFilePath : this.filePath;
-            _packFile(this.unpackedFileContents, options).then((data) => {
-                const dataToSave = this.strategy.file.postPackFile(
-                    this.packedFileContents,
-                    data
-                );
-                if (options && options.sync) {
-                    _saveSync(destination, dataToSave);
-                    postSaveActions();
-                } else {
-                    _save(destination, dataToSave, (err) => {
-                        postSaveActions(err);
-                    });
-                }
-                function postSaveActions(err) {
-                    if (saveOnChangeEnabled) {
-                        // Re-enable save on change after packing
-                        that.settings.saveOnChange = true;
-                    }
-                    if (err) {
-                        reject(err);
-                        that.emit('save-error');
-                    }
-                    resolve('saved');
-                    that.emit('saved');
-                }
-            });
-        });
+        return this._source.canOverlapSaves
+            ? this._startSave(outputFilePath, options)
+            : this._enqueue(() => this._startSave(outputFilePath, options));
     }
     /**
      * @returns {Buffer}
@@ -492,6 +696,162 @@ class FranchiseFile extends EventEmitter {
     }
 }
 
+/** @param {function(): FranchiseFile} createFile @returns {Promise<FranchiseFile>} */
+function waitUntilReady(createFile) {
+    return new Promise((resolve, reject) => {
+        const file = createFile();
+        if (file.settings.autoParse) {
+            file.on('ready', () => resolve(file));
+            file.on('error', (err) => reject(err));
+        } else {
+            resolve(file);
+        }
+    });
+}
+
+async function createFromSource(filePath, settings) {
+    if (filePath) {
+        throw new Error('Pass either a file path or a source, not both.');
+    }
+    const { source } = settings;
+    const openedContents = await source.open();
+    try {
+        return await waitUntilReady(
+            () => new FranchiseFile(null, settings, openedContents ?? {})
+        );
+    } catch (err) {
+        try {
+            await source.close?.();
+        } catch {
+            // The first error explains what went wrong
+        }
+        throw err;
+    }
+}
+
+/** @param {SourceContents} opened @param {FranchiseFileSettings} settings @returns {LoadedContents} */
+function loadContents(opened, settings) {
+    const rawContents = opened?.contents;
+    if (!Buffer.isBuffer(rawContents)) {
+        throw invalidContentsError('The source did not return a Buffer.');
+    }
+    const type = opened.gameYear
+        ? getKnownType(opened, settings)
+        : getFileType(rawContents, settings);
+    let expectedSchemaVersion = getSchemaMetadata(rawContents, type);
+    let packedFileContents;
+    let unpackedFileContents = rawContents;
+    if (type.compressed) {
+        packedFileContents = rawContents;
+        unpackedFileContents = unpackFile(rawContents, type);
+        if (type.format === Constants.FORMAT.FRANCHISE_COMMON) {
+            const newType = getFileType(unpackedFileContents, settings);
+            type.year = newType.year;
+            type.gameType = newType.gameType;
+            expectedSchemaVersion = getSchemaMetadata(
+                unpackedFileContents,
+                newType
+            );
+        }
+    }
+    if (type.year === 27) {
+        expectedSchemaVersion =
+            getSchemaMetadataFromTables(unpackedFileContents, type.year) ??
+            expectedSchemaVersion;
+    }
+    return {
+        rawContents,
+        packedFileContents,
+        unpackedFileContents,
+        type,
+        expectedSchemaVersion
+    };
+}
+
+/** @param {SourceContents} opened @param {FranchiseFileSettings} settings @returns {FileType} */
+function getKnownType({ contents, gameYear, gameType }, settings) {
+    if (contents.length < UNCOMPRESSED_HEADER_SIZE || isCompressed(contents)) {
+        throw invalidContentsError(
+            'The source did not return uncompressed franchise data.'
+        );
+    }
+    return {
+        format: Constants.FORMAT.FRANCHISE,
+        compressed: false,
+        year: settings.gameYearOverride ?? gameYear,
+        gameType:
+            settings.gameTypeOverride ?? gameType ?? Constants.GAME_TYPE.MADDEN
+    };
+}
+
+/** @param {Buffer} contents @returns {Array<AssetTable>} */
+function parseAssetTable(contents) {
+    const assetTable = [];
+    const assetTableEntries = contents.readUInt32BE(36);
+    let currentOffset = contents.readUInt32BE(4);
+    for (let i = 0; i < assetTableEntries; i++) {
+        assetTable.push({
+            assetId: contents.readUInt32BE(currentOffset),
+            reference: contents.readUInt32BE(currentOffset + 4)
+        });
+        currentOffset += 8;
+    }
+    return assetTable;
+}
+
+/** @param {Array<FranchiseFileTable>} tables @param {FranchiseSchema} schemaList */
+function applySchemas(tables, schemaList) {
+    tables.forEach((table) => {
+        const schema = schemaList.getSchema(table.name);
+        if (schema) {
+            table.schema = schema;
+        }
+    });
+}
+
+/** @param {FranchiseFileTable} table */
+function clearChangedFlags(table) {
+    // Saving a file already cleared everything
+    if (!table.isChanged) {
+        return;
+    }
+    table.isChanged = false;
+    [table.records, table.table2Records, table.table3Records].forEach(
+        (units) => {
+            units.forEach((unit) => {
+                if (unit.isChanged) {
+                    unit.isChanged = false;
+                }
+            });
+        }
+    );
+}
+
+/** @param {string | URL | null} a @param {string | URL | null} b @returns {boolean} */
+function isSamePath(a, b) {
+    return a === b || resolvePath(a) === resolvePath(b);
+}
+
+/** Other types that `fs` accepts, such as Buffers, are returned as they are. */
+function resolvePath(value) {
+    if (value instanceof URL) {
+        return fileURLToPath(value);
+    }
+    return typeof value === 'string' ? path.resolve(value) : value;
+}
+
+/** @param {string} message */
+function invalidContentsError(message) {
+    return new FranchiseSourceError('INVALID_CONTENTS', message);
+}
+
+function unsavedChangesError() {
+    return new FranchiseSourceError(
+        'UNSAVED_CHANGES',
+        'There are unsaved changes. Save them first, or refresh with { discardChanges: true }.'
+    );
+}
+
 function unpackFile(data, type) {
     let offset = 0;
     if (type.format === Constants.FORMAT.FRANCHISE) {
@@ -500,38 +860,6 @@ function unpackFile(data, type) {
     return zlib.inflateSync(data.slice(offset), {
         chunkSize: Constants.ZLIB_CHUNK_SIZE
     });
-}
-
-function _packFile(data, options) {
-    return new Promise((resolve, reject) => {
-        if (options && options.sync) {
-            const newData = zlib.deflateSync(data, {
-                windowBits: 15,
-                chunkSize: Constants.ZLIB_CHUNK_SIZE
-            });
-            resolve(newData);
-        } else {
-            zlib.deflate(
-                data,
-                {
-                    windowBits: 15,
-                    chunkSize: Constants.ZLIB_CHUNK_SIZE
-                },
-                function (err, newData) {
-                    if (err) reject(err);
-                    resolve(newData);
-                }
-            );
-        }
-    });
-}
-
-function _save(destination, packedContents, callback) {
-    fs.writeFile(destination, packedContents, callback);
-}
-
-function _saveSync(destination, packedContents) {
-    fs.writeFileSync(destination, packedContents);
 }
 
 /**
